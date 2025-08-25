@@ -101,6 +101,10 @@ bool Program::logLooksSafe()
 	GLchar* debug;
 	GLint debugLength;
 	glGetProgramiv(handle, GL_INFO_LOG_LENGTH, &debugLength);
+	if (debugLength == 0)
+	{
+		return result;
+	}
 	debug = new GLchar[debugLength];
 	glGetProgramInfoLog(handle, debugLength, &debugLength, debug);
 	// when log contains "software" but not "hardware",
