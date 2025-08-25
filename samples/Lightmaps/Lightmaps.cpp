@@ -378,7 +378,7 @@ int main(int argc, char** argv)
 		error("",false);
 	}
 	// log messages to console
-	rr::RRReporter::createPrintfReporter();
+	rr::RRReporter *reporter = rr::RRReporter::createPrintfReporter();
 
 	rr_io::registerIO(argc,argv);
 
@@ -490,6 +490,9 @@ int main(int argc, char** argv)
 		glfwSwapBuffers(window);
 	}
 #endif
+
+	delete solver;
+	delete reporter;
 
 	return 0;
 }
