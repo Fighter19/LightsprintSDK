@@ -94,7 +94,7 @@ struct AVPacketWrapper : public AVPacket
 	}
 	virtual ~AVPacketWrapper()
 	{
-		av_free_packet(this);
+		av_packet_unref(this);
 	}
 };
 
@@ -262,7 +262,6 @@ public:
 		image_visible = nullptr;
 
 		// open file and start decoding first frame on background
-		av_register_all();		
 		open_file(_filename); // we can call this from demux_thread, but we prefer blocking until width/height/duration are known
 		if (hasAudio() || hasVideo()) // hasXxx works only after open_file()
 			demux_thread = std::thread(&FFmpegPlayer::demux_proc, this);
@@ -388,47 +387,61 @@ public:
 				AVPacketWrapper* avPacket = audio_packetQueue.blocking_pop(aborting); // blocking [#62]
 				if (avPacket)
 				{
-					int got_frame = 0;
-					avcodec_decode_audio4(audio_avCodecContext, avFrame, &got_frame, avPacket);
-					if (got_frame && avFrame->nb_samples)
+					int ret = avcodec_send_packet(audio_avCodecContext, avPacket);
+					if (ret < 0 && ret != AVERROR(EAGAIN) && ret != AVERROR_EOF)
 					{
-						unsigned sampleBytes = Pa_GetSampleSize(pa_sampleFormat); // in one channel
-						unsigned channelBytes = sampleBytes*avFrame->nb_samples;
-						unsigned allBytes = channelBytes*audio_avCodecContext->channels;
-						if (buf && allBytes>bufBytes)
-							RR_SAFE_DELETE_ARRAY(buf);
-						if (convert_to_interleaved)
+						RRReporter::report(rr::WARN, "avcodec_send_packet() failed: %d\n", ret);
+					}
+					while (ret >= 0)
+					{
+						ret = avcodec_receive_frame(audio_avCodecContext, avFrame);
+						if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF)
+							break;
+						else if (ret < 0)
 						{
-							if (!buf)
-								buf = new char[bufBytes=allBytes];
-							char* dst = buf;
-							for (unsigned s=0;s<avFrame->nb_samples;s++)
-								for (unsigned c=0;c<audio_avCodecContext->channels;c++)
-								{
-									memcpy(dst,&avFrame->data[c][s*sampleBytes],sampleBytes);
-									dst += sampleBytes;
-								}
-							Pa_WriteStream(pa_stream,buf,avFrame->nb_samples);
+							RRReporter::report(rr::WARN, "avcodec_receive_frame() failed: %d\n", ret);
+							break;
 						}
-						else if (convert_to_planar)
+						if (avFrame->nb_samples)
 						{
-							if (!buf)
-								buf = new char[bufBytes=allBytes];
-							char* bufPtrs[8] = {buf,buf+channelBytes,buf+2*channelBytes,buf+3*channelBytes,buf+4*channelBytes,buf+5*channelBytes,buf+6*channelBytes,buf+7*channelBytes};
-							uint8_t* src = avFrame->data[0];
-							for (unsigned s=0;s<avFrame->nb_samples;s++)
-								for (unsigned c=0;c<audio_avCodecContext->channels;c++)
-								{
-									memcpy(&bufPtrs[c][s*sampleBytes],src,sampleBytes);
-									src += sampleBytes;
-								}
-							Pa_WriteStream(pa_stream,bufPtrs,avFrame->nb_samples);
-						}
-						else
-						{
-							// very simple, but the only synchronization is blocking when buffer is full,
-							// we might need to leave Pa_WriteStream for audio callback later, to improve accuracy
-							Pa_WriteStream(pa_stream,avFrame->data,avFrame->nb_samples); // blocking, but only for a short time period, no need for external wake up
+							unsigned sampleBytes = Pa_GetSampleSize(pa_sampleFormat); // in one channel
+							unsigned channelBytes = sampleBytes*avFrame->nb_samples;
+							unsigned allBytes = channelBytes*audio_avCodecContext->channels;
+							if (buf && allBytes>bufBytes)
+								RR_SAFE_DELETE_ARRAY(buf);
+							if (convert_to_interleaved)
+							{
+								if (!buf)
+									buf = new char[bufBytes=allBytes];
+								char* dst = buf;
+								for (unsigned s=0;s<avFrame->nb_samples;s++)
+									for (unsigned c=0;c<audio_avCodecContext->channels;c++)
+									{
+										memcpy(dst,&avFrame->data[c][s*sampleBytes],sampleBytes);
+										dst += sampleBytes;
+									}
+								Pa_WriteStream(pa_stream,buf,avFrame->nb_samples);
+							}
+							else if (convert_to_planar)
+							{
+								if (!buf)
+									buf = new char[bufBytes=allBytes];
+								char* bufPtrs[8] = {buf,buf+channelBytes,buf+2*channelBytes,buf+3*channelBytes,buf+4*channelBytes,buf+5*channelBytes,buf+6*channelBytes,buf+7*channelBytes};
+								uint8_t* src = avFrame->data[0];
+								for (unsigned s=0;s<avFrame->nb_samples;s++)
+									for (unsigned c=0;c<audio_avCodecContext->channels;c++)
+									{
+										memcpy(&bufPtrs[c][s*sampleBytes],src,sampleBytes);
+										src += sampleBytes;
+									}
+								Pa_WriteStream(pa_stream,bufPtrs,avFrame->nb_samples);
+							}
+							else
+							{
+								// very simple, but the only synchronization is blocking when buffer is full,
+								// we might need to leave Pa_WriteStream for audio callback later, to improve accuracy
+								Pa_WriteStream(pa_stream,avFrame->data,avFrame->nb_samples); // blocking, but only for a short time period, no need for external wake up
+							}
 						}
 					}
 					delete avPacket;
@@ -525,40 +538,57 @@ public:
 			int got_frame = 0;
 			if (!avFrame)
 				avFrame = av_frame_alloc();
-			avcodec_decode_video2(video_avCodecContext, avFrame, &got_frame, avPacket);
-#ifdef SUPPORT_LIBAV
-			int64_t pts = guess_correct_pts(&ptsCorrectionContext,avFrame->pkt_pts,avFrame->pkt_dts);
-#else
-			int64_t pts = av_frame_get_best_effort_timestamp(avFrame);
-#endif
-			if (pts==AV_NOPTS_VALUE)
+
+			int ret = avcodec_send_packet(video_avCodecContext, avPacket);
+			if (ret < 0 && ret != AVERROR(EAGAIN) && ret != AVERROR_EOF)
 			{
-				pts = 0;
+				RRReporter::report(rr::WARN, "avcodec_send_packet() failed: %d\n", ret);
 			}
-			if (got_frame)
+			while (ret >= 0)
 			{
-				VideoPicture* image_inProgress = new VideoPicture(avFrame, pts * av_q2d(video_avStream->time_base), format);
-				RRBuffer* buffer = image_inProgress->buffer;
-				if (buffer)
+				ret = avcodec_receive_frame(video_avCodecContext, avFrame);
+				if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF)
+					break;
+				else if (ret < 0)
 				{
-					unsigned bypp = (format==rr::BF_RGB)?3:((format==rr::BF_RGBA)?4:1);
-					unsigned char* data = buffer->lock(rr::BL_DISCARD_AND_WRITE);
-					uint8_t* dst[] = {data+buffer->getWidth()*(buffer->getHeight()-1)*bypp, nullptr};
-					int dstStride[] = {(int)bypp*-(int)buffer->getWidth(), 0};
-					sws_scale(video_swsContext, (uint8_t const * const *)avFrame->data, avFrame->linesize, 0, video_avCodecContext->height, dst, dstStride);
-					buffer->unlock();
-					image_inProgress->dbg_seekSeconds = dbg_seekSeconds;
-					image_inProgress->dbg_numImagesSinceStart = dbg_numImagesSinceStart;
-					image_inProgress->dbg_numImagesSinceSeek = imagesPushedSinceSeek;
-					dbg_numImagesSinceStart++;
-					imagesPushedSinceSeek++;
-					image_queue.blocking_push(image_inProgress,aborting); // blocking [#50]
+					RRReporter::report(rr::WARN, "avcodec_receive_frame() failed: %d\n", ret);
+					break;
 				}
-				else
+#ifdef SUPPORT_LIBAV
+				int64_t pts = guess_correct_pts(&ptsCorrectionContext,avFrame->pts,avFrame->pkt_dts);
+#else
+				int64_t pts = av_frame_get_best_effort_timestamp(avFrame);
+#endif
+				if (pts==AV_NOPTS_VALUE)
 				{
-					// when something goes terribly wrong and we run out of memory, this is the most likely allocation failure
-					delete image_inProgress;
-					RR_LIMITED_TIMES(1,RRReporter::report(ERRO,"Video playback run out of address space.\n"));
+					pts = 0;
+				}
+				got_frame = 1;
+				if (got_frame)
+				{
+					VideoPicture* image_inProgress = new VideoPicture(avFrame, pts * av_q2d(video_avStream->time_base), format);
+					RRBuffer* buffer = image_inProgress->buffer;
+					if (buffer)
+					{
+						unsigned bypp = (format==rr::BF_RGB)?3:((format==rr::BF_RGBA)?4:1);
+						unsigned char* data = buffer->lock(rr::BL_DISCARD_AND_WRITE);
+						uint8_t* dst[] = {data+buffer->getWidth()*(buffer->getHeight()-1)*bypp, nullptr};
+						int dstStride[] = {(int)bypp*-(int)buffer->getWidth(), 0};
+						sws_scale(video_swsContext, (uint8_t const * const *)avFrame->data, avFrame->linesize, 0, video_avCodecContext->height, dst, dstStride);
+						buffer->unlock();
+						image_inProgress->dbg_seekSeconds = dbg_seekSeconds;
+						image_inProgress->dbg_numImagesSinceStart = dbg_numImagesSinceStart;
+						image_inProgress->dbg_numImagesSinceSeek = imagesPushedSinceSeek;
+						dbg_numImagesSinceStart++;
+						imagesPushedSinceSeek++;
+						image_queue.blocking_push(image_inProgress,aborting); // blocking [#50]
+					}
+					else
+					{
+						// when something goes terribly wrong and we run out of memory, this is the most likely allocation failure
+						delete image_inProgress;
+						RR_LIMITED_TIMES(1,RRReporter::report(ERRO,"Video playback run out of address space.\n"));
+					}
 				}
 			}
 			delete avPacket;
@@ -657,14 +687,15 @@ public:
 	{
 		if (stream_index < 0 || stream_index >= (int)avFormatContext->nb_streams)
 			return nullptr;
-		AVCodec* avCodec = avcodec_find_decoder(avFormatContext->streams[stream_index]->codec->codec_id);
+		AVStream* stream = avFormatContext->streams[stream_index];
+		const AVCodec* avCodec = avcodec_find_decoder(stream->codecpar->codec_id);
 		if (!avCodec)
 		{
 			RRReporter::report(WARN,LIB_NAME ": unsupported codec\n");
 			return nullptr;
 		}
 		AVCodecContext* avCodecContext = avcodec_alloc_context3(avCodec);
-		int err = avcodec_copy_context(avCodecContext, avFormatContext->streams[stream_index]->codec);
+		int err = avcodec_parameters_to_context(avCodecContext, stream->codecpar);
 		if (err)
 		{
 			#define AV_ERROR_MAX_STRING_SIZE 64
@@ -674,7 +705,7 @@ public:
 				av_strerror(err,tmp,AV_ERROR_MAX_STRING_SIZE); \
 				RRReporter::report(WARN,LIB_NAME ": " func "()=%s\n",tmp); \
 			}			
-			REPORT("avcodec_copy_context",err);
+			REPORT("avcodec_parameters_to_context",err);
 			return nullptr;
 		}
 		err = avcodec_open2(avCodecContext, avCodec, NULL);
@@ -720,7 +751,7 @@ public:
 		// Open streams
 		for (unsigned i=0; i<avFormatContext->nb_streams; i++)
 		{
-			if (audio_streamIndex==-1 && avFormatContext->streams[i]->codec->codec_type==AVMEDIA_TYPE_AUDIO)
+			if (audio_streamIndex==-1 && avFormatContext->streams[i]->codecpar->codec_type==AVMEDIA_TYPE_AUDIO)
 			{
 				audio_streamIndex = i;
 				audio_avStream = avFormatContext->streams[audio_streamIndex];
@@ -731,7 +762,7 @@ public:
 					audio_thread = std::thread(&FFmpegPlayer::audio_proc,this);
 				}
 			}
-			if (video_streamIndex==-1 && avFormatContext->streams[i]->codec->codec_type==AVMEDIA_TYPE_VIDEO)
+			if (video_streamIndex==-1 && avFormatContext->streams[i]->codecpar->codec_type==AVMEDIA_TYPE_VIDEO)
 			{
 				video_streamIndex = i;
 				video_avStream = avFormatContext->streams[video_streamIndex];
