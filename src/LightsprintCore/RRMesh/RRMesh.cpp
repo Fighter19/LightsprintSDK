@@ -135,11 +135,12 @@ RRReal RRMesh::getTriangleArea(unsigned i) const
 //
 // RRMesh tools
 
-struct AABBCache // 36 bytes of data
+struct AABBCache // 40 bytes of data
 {
 	RRVec3 mini;
 	RRVec3 maxi;
 	RRVec3 center;
+	unsigned version;
 };
 
 RRMesh::RRMesh()
